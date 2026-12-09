@@ -16,8 +16,8 @@ import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.WindowManager;
 
@@ -39,11 +39,13 @@ public class ScreenCaptureService extends Service {
     private MediaProjection mediaProjection;
     private VirtualDisplay virtualDisplay;
     private ImageReader imageReader;
+    private HandlerThread captureThread;
+    private Handler captureHandler;
     private OkHttpClient httpClient;
     private WebSocket webSocket;
 
-    private int captureWidth = 380;
-    private int captureHeight = 760;
+    private int captureWidth = 360;
+    private int captureHeight = 720;
     private int densityDpi;
     private long lastFrameSentMs = 0L;
 
@@ -70,8 +72,10 @@ public class ScreenCaptureService extends Service {
 
         densityDpi = metrics.densityDpi;
         float ratio = (metrics.widthPixels > 0) ? ((float) metrics.heightPixels / metrics.widthPixels) : 2.0f;
-        captureWidth = 380;
+        captureWidth = 360;
         captureHeight = Math.max(240, (int) (captureWidth * ratio));
+        if (captureWidth % 2 != 0) captureWidth++;
+        if (captureHeight % 2 != 0) captureHeight++;
 
         if (pcIp != null && !pcIp.isEmpty()) {
             connectSocket(pcIp);
@@ -116,6 +120,7 @@ public class ScreenCaptureService extends Service {
         webSocket = httpClient.newWebSocket(request, new WebSocketListener() {
             @Override
             public void onOpen(WebSocket ws, Response response) {
+                webSocket = ws;
                 ws.send("PHONE_CONNECTED");
             }
 
@@ -145,10 +150,35 @@ public class ScreenCaptureService extends Service {
                 } catch (Exception ignored) {
                 }
             }
+
+            @Override
+            public void onClosed(WebSocket ws, int code, String reason) {
+                if (webSocket == ws) {
+                    webSocket = null;
+                }
+            }
+
+            @Override
+            public void onFailure(WebSocket ws, Throwable t, Response response) {
+                if (webSocket == ws) {
+                    webSocket = null;
+                }
+            }
         });
     }
 
     private void startScreenCapture() {
+        captureThread = new HandlerThread("ScreenCaptureThread");
+        captureThread.start();
+        captureHandler = new Handler(captureThread.getLooper());
+
+        mediaProjection.registerCallback(new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+                stopSelf();
+            }
+        }, captureHandler);
+
         imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2);
         virtualDisplay = mediaProjection.createVirtualDisplay(
                 "RemoteControlDisplay",
@@ -158,46 +188,48 @@ public class ScreenCaptureService extends Service {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader.getSurface(),
                 null,
-                null
+                captureHandler
         );
 
         imageReader.setOnImageAvailableListener(reader -> {
-            long now = System.currentTimeMillis();
-            if (now - lastFrameSentMs < 85L) {
-                Image skipped = reader.acquireLatestImage();
-                if (skipped != null) {
-                    skipped.close();
-                }
-                return;
-            }
-            lastFrameSentMs = now;
-
             Image image = null;
             Bitmap paddedBitmap = null;
             Bitmap cleanBitmap = null;
             try {
                 image = reader.acquireLatestImage();
-                if (image == null || webSocket == null) {
+                if (image == null) {
+                    return;
+                }
+
+                long now = System.currentTimeMillis();
+                if (now - lastFrameSentMs < 100L) {
+                    return;
+                }
+                lastFrameSentMs = now;
+
+                WebSocket activeWs = webSocket;
+                if (activeWs == null) {
                     return;
                 }
 
                 Image.Plane[] planes = image.getPlanes();
+                if (planes == null || planes.length == 0) {
+                    return;
+                }
+
                 ByteBuffer buffer = planes[0].getBuffer();
                 int pixelStride = planes[0].getPixelStride();
                 int rowStride = planes[0].getRowStride();
-                int rowPadding = rowStride - pixelStride * captureWidth;
+                int strideWidth = Math.max(captureWidth, rowStride / pixelStride);
 
-                paddedBitmap = Bitmap.createBitmap(
-                        captureWidth + (rowPadding / pixelStride),
-                        captureHeight,
-                        Bitmap.Config.ARGB_8888
-                );
+                buffer.rewind();
+                paddedBitmap = Bitmap.createBitmap(strideWidth, captureHeight, Bitmap.Config.ARGB_8888);
                 paddedBitmap.copyPixelsFromBuffer(buffer);
                 cleanBitmap = Bitmap.createBitmap(paddedBitmap, 0, 0, captureWidth, captureHeight);
 
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
-                cleanBitmap.compress(Bitmap.CompressFormat.JPEG, 52, out);
-                webSocket.send(ByteString.of(out.toByteArray()));
+                cleanBitmap.compress(Bitmap.CompressFormat.JPEG, 55, out);
+                activeWs.send(ByteString.of(out.toByteArray()));
             } catch (Exception ignored) {
             } finally {
                 if (cleanBitmap != null && !cleanBitmap.isRecycled()) {
@@ -210,7 +242,7 @@ public class ScreenCaptureService extends Service {
                     image.close();
                 }
             }
-        }, new Handler(Looper.getMainLooper()));
+        }, captureHandler);
     }
 
     private void createNotificationChannel() {
@@ -238,6 +270,9 @@ public class ScreenCaptureService extends Service {
         }
         if (mediaProjection != null) {
             mediaProjection.stop();
+        }
+        if (captureThread != null) {
+            captureThread.quitSafely();
         }
         if (webSocket != null) {
             webSocket.close(1000, "Service stopped");
