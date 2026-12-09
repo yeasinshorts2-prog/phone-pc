@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
@@ -52,7 +53,12 @@ public class ScreenCaptureService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         createNotificationChannel();
-        startForeground(101, buildForegroundNotification());
+        Notification notification = buildForegroundNotification();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        } else {
+            startForeground(101, notification);
+        }
 
         if (intent == null) {
             return START_NOT_STICKY;
@@ -94,12 +100,7 @@ public class ScreenCaptureService extends Service {
     }
 
     private Notification buildForegroundNotification() {
-        Notification.Builder builder;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder = new Notification.Builder(this, CHANNEL_ID);
-        } else {
-            builder = new Notification.Builder(this);
-        }
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID);
         return builder
                 .setContentTitle("PC Remote Control")
                 .setContentText("ওয়াই-ফাই দিয়ে পিসি থেকে ফোন কন্ট্রোল সক্রিয় আছে")
@@ -172,20 +173,14 @@ public class ScreenCaptureService extends Service {
         captureThread.start();
         captureHandler = new Handler(captureThread.getLooper());
 
-        mediaProjection.registerCallback(new MediaProjection.Callback() {
-            @Override
-            public void onStop() {
-                stopSelf();
-            }
-        }, captureHandler);
-
         imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2);
+        int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC | DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR;
         virtualDisplay = mediaProjection.createVirtualDisplay(
                 "RemoteControlDisplay",
                 captureWidth,
                 captureHeight,
                 densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                flags,
                 imageReader.getSurface(),
                 null,
                 captureHandler
@@ -193,8 +188,8 @@ public class ScreenCaptureService extends Service {
 
         imageReader.setOnImageAvailableListener(reader -> {
             Image image = null;
-            Bitmap paddedBitmap = null;
-            Bitmap cleanBitmap = null;
+            Bitmap rowBitmap = null;
+            Bitmap croppedBitmap = null;
             try {
                 image = reader.acquireLatestImage();
                 if (image == null) {
@@ -202,7 +197,7 @@ public class ScreenCaptureService extends Service {
                 }
 
                 long now = System.currentTimeMillis();
-                if (now - lastFrameSentMs < 100L) {
+                if (now - lastFrameSentMs < 110L) {
                     return;
                 }
                 lastFrameSentMs = now;
@@ -218,25 +213,37 @@ public class ScreenCaptureService extends Service {
                 }
 
                 ByteBuffer buffer = planes[0].getBuffer();
-                int pixelStride = planes[0].getPixelStride();
+                int pixelStride = Math.max(1, planes[0].getPixelStride());
                 int rowStride = planes[0].getRowStride();
-                int strideWidth = Math.max(captureWidth, rowStride / pixelStride);
+                int rowPixels = Math.max(captureWidth, rowStride / pixelStride);
 
+                int neededBytes = rowPixels * captureHeight * 4;
                 buffer.rewind();
-                paddedBitmap = Bitmap.createBitmap(strideWidth, captureHeight, Bitmap.Config.ARGB_8888);
-                paddedBitmap.copyPixelsFromBuffer(buffer);
-                cleanBitmap = Bitmap.createBitmap(paddedBitmap, 0, 0, captureWidth, captureHeight);
+                if (buffer.remaining() < neededBytes) {
+                    rowPixels = captureWidth;
+                    neededBytes = rowPixels * captureHeight * 4;
+                    if (buffer.remaining() < neededBytes) {
+                        return;
+                    }
+                }
+
+                byte[] pixelBytes = new byte[neededBytes];
+                buffer.get(pixelBytes, 0, neededBytes);
+
+                rowBitmap = Bitmap.createBitmap(rowPixels, captureHeight, Bitmap.Config.ARGB_8888);
+                rowBitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixelBytes));
+                croppedBitmap = Bitmap.createBitmap(rowBitmap, 0, 0, captureWidth, captureHeight);
 
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
-                cleanBitmap.compress(Bitmap.CompressFormat.JPEG, 55, out);
+                croppedBitmap.compress(Bitmap.CompressFormat.JPEG, 55, out);
                 activeWs.send(ByteString.of(out.toByteArray()));
             } catch (Exception ignored) {
             } finally {
-                if (cleanBitmap != null && !cleanBitmap.isRecycled()) {
-                    cleanBitmap.recycle();
+                if (croppedBitmap != null && !croppedBitmap.isRecycled()) {
+                    croppedBitmap.recycle();
                 }
-                if (paddedBitmap != null && !paddedBitmap.isRecycled()) {
-                    paddedBitmap.recycle();
+                if (rowBitmap != null && !rowBitmap.isRecycled()) {
+                    rowBitmap.recycle();
                 }
                 if (image != null) {
                     image.close();
@@ -246,16 +253,14 @@ public class ScreenCaptureService extends Service {
     }
 
     private void createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID,
-                    "PC Remote Control Service",
-                    NotificationManager.IMPORTANCE_LOW
-            );
-            NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null) {
-                manager.createNotificationChannel(channel);
-            }
+        NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID,
+                "PC Remote Control Service",
+                NotificationManager.IMPORTANCE_LOW
+        );
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager != null) {
+            manager.createNotificationChannel(channel);
         }
     }
 
