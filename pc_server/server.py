@@ -96,6 +96,7 @@ HTML_PAGE = """<!DOCTYPE html>
     const statusEl = document.getElementById("status");
     const wsUrl = "ws://" + window.location.hostname + ":8765";
     const socket = new WebSocket(wsUrl);
+    socket.binaryType = "arraybuffer";
 
     let dragging = false;
     let startX = 0;
@@ -112,7 +113,7 @@ HTML_PAGE = """<!DOCTYPE html>
     socket.onmessage = (event) => {
       if (typeof event.data === "string") {
         if (event.data === "PHONE_CONNECTED") {
-          statusEl.textContent = "ফোন কানেক্ট হয়েছে — মাউস দিয়ে কন্ট্রোল করুন";
+          statusEl.textContent = "ফোন কানেক্ট হয়েছে — লাইভ স্ক্রিন আসছে...";
         }
         return;
       }
@@ -207,11 +208,11 @@ async def relay_handler(websocket, path=None):
     try:
         async for message in websocket:
             for client in list(peers):
-                if client != websocket and client.open:
+                if client is not websocket:
                     try:
                         await client.send(message)
                     except Exception:
-                        pass
+                        peers.discard(client)
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
